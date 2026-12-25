@@ -120,7 +120,7 @@ fn backup(path: &PathBuf) -> Result<()> {
     Ok(())
 }
 
-/// Append a new Host block to ~/.ssh/config (with timestamped backup).
+/// Add a new Host block to ~/.ssh/config (with timestamped backup).
 pub fn add_host(entry: &HostEntry) -> Result<()> {
     let path = ssh_config_path()?;
     if load_hosts()?.iter().any(|h| h.alias == entry.alias) {
@@ -131,15 +131,43 @@ pub fn add_host(entry: &HostEntry) -> Result<()> {
     }
     backup(&path)?;
     let existing = if path.exists() { fs::read_to_string(&path)? } else { String::new() };
-    let sep = if existing.is_empty() || existing.ends_with("\n\n") {
+    fs::write(&path, add_in(&existing, entry))?;
+    Ok(())
+}
+
+/// Append the block, or put it before `Host *` / `Match all` when there is
+/// one: ssh uses the first value it finds, so defaults that come earlier would
+/// win over the new host's own settings.
+fn add_in(content: &str, entry: &HostEntry) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    let defaults = lines.iter().position(|line| match split_keyword(line) {
+        Some((key, rest)) if key == "host" => rest.split_whitespace().any(|p| p == "*"),
+        Some((key, rest)) if key == "match" => rest.trim().eq_ignore_ascii_case("all"),
+        _ => false,
+    });
+    if let Some(mut at) = defaults {
+        // comments right above the defaults belong to them
+        while at > 0 && lines[at - 1].trim().starts_with('#') {
+            at -= 1;
+        }
+        let block = render_block(entry);
+        let mut out: Vec<&str> = lines[..at].to_vec();
+        if out.last().is_some_and(|l| !l.trim().is_empty()) {
+            out.push("");
+        }
+        out.extend(block.lines());
+        out.push("");
+        out.extend(&lines[at..]);
+        return out.join("\n") + if content.ends_with('\n') { "\n" } else { "" };
+    }
+    let sep = if content.is_empty() || content.ends_with("\n\n") {
         ""
-    } else if existing.ends_with('\n') {
+    } else if content.ends_with('\n') {
         "\n"
     } else {
         "\n\n"
     };
-    fs::write(&path, format!("{}{}{}", existing, sep, render_block(entry)))?;
-    Ok(())
+    format!("{}{}{}", content, sep, render_block(entry))
 }
 
 /// Locate the block whose Host line declares exactly `[alias]`.
@@ -402,5 +430,30 @@ mod tests {
         let input = "Host a\n    HostName x\n\nHost b\n    HostName y\n";
         let out = remove_in(input, "b").unwrap();
         assert_eq!(out, "Host a\n    HostName x\n");
+    }
+
+    fn new_host() -> HostEntry {
+        HostEntry { alias: "new".into(), user: Some("me".into()), ..Default::default() }
+    }
+
+    #[test]
+    fn add_goes_before_the_defaults_and_their_comment() {
+        let input = "Host a\n    User x\n\n# defaults\nHost *\n    User nobody\n";
+        assert_eq!(
+            add_in(input, &new_host()),
+            "Host a\n    User x\n\nHost new\n    User me\n\n# defaults\nHost *\n    User nobody\n"
+        );
+    }
+
+    #[test]
+    fn add_goes_before_match_all() {
+        let out = add_in("Match all\n    User nobody\n", &new_host());
+        assert_eq!(out, "Host new\n    User me\n\nMatch all\n    User nobody\n");
+    }
+
+    #[test]
+    fn add_appends_when_there_are_no_defaults() {
+        let out = add_in("Host *.example.com\n    User x\n", &new_host());
+        assert_eq!(out, "Host *.example.com\n    User x\n\nHost new\n    User me\n");
     }
 }
