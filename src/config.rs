@@ -56,37 +56,73 @@ fn split_keyword(line: &str) -> Option<(String, &str)> {
     Some((key, rest))
 }
 
+/// Split the part after the keyword into its arguments and the trailing comment
+/// (empty if there is none). Double quotes group words, and an argument that
+/// starts with '#' begins a comment, as in OpenSSH.
+fn split_args(rest: &str) -> (Vec<String>, &str) {
+    let mut args = Vec::new();
+    let mut rest = rest.trim();
+    while !rest.is_empty() && !rest.starts_with('#') {
+        let (arg, after) = match rest.strip_prefix('"') {
+            Some(quoted) => quoted.split_once('"').unwrap_or((quoted, "")),
+            None => rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len())),
+        };
+        args.push(arg.to_string());
+        rest = after.trim_start();
+    }
+    (args, rest)
+}
+
+/// Quote a value that ssh would otherwise read as several arguments.
+fn quote(value: &str) -> String {
+    let bare = value.trim_matches('"');
+    if bare.contains(char::is_whitespace) || bare.starts_with('#') {
+        format!("\"{}\"", bare)
+    } else {
+        bare.to_string()
+    }
+}
+
+/// Parse the config into host entries. Like ssh, the first value of an option
+/// wins when a block repeats it.
 pub fn parse(content: &str) -> Vec<HostEntry> {
     let mut hosts: Vec<HostEntry> = Vec::new();
     let mut current: Vec<HostEntry> = Vec::new();
 
     for raw in content.lines() {
         let Some((key, value)) = split_keyword(raw) else { continue };
-        let value = value.trim_end().trim_matches('"');
+        let (args, _) = split_args(value);
+        let value = args.first().cloned().unwrap_or_default();
 
         match key.as_str() {
             "host" => {
                 hosts.append(&mut current);
-                for alias in value.split_whitespace() {
+                for alias in args {
                     if alias.contains('*') || alias.contains('?') || alias.starts_with('!') {
                         continue;
                     }
-                    current.push(HostEntry { alias: alias.to_string(), ..Default::default() });
+                    current.push(HostEntry { alias, ..Default::default() });
                 }
             }
             // options under a Match line belong to the match scope, not the
             // preceding Host block
             "match" => hosts.append(&mut current),
-            "hostname" => current.iter_mut().for_each(|h| h.hostname = Some(value.to_string())),
-            "user" => current.iter_mut().for_each(|h| h.user = Some(value.to_string())),
+            "hostname" => current.iter_mut().for_each(|h| {
+                h.hostname.get_or_insert_with(|| value.clone());
+            }),
+            "user" => current.iter_mut().for_each(|h| {
+                h.user.get_or_insert_with(|| value.clone());
+            }),
             "port" => {
                 if let Ok(p) = value.parse::<u16>() {
-                    current.iter_mut().for_each(|h| h.port = Some(p));
+                    current.iter_mut().for_each(|h| {
+                        h.port.get_or_insert(p);
+                    });
                 }
             }
-            "identityfile" => {
-                current.iter_mut().for_each(|h| h.identity_file = Some(value.to_string()))
-            }
+            "identityfile" => current.iter_mut().for_each(|h| {
+                h.identity_file.get_or_insert_with(|| value.clone());
+            }),
             _ => {}
         }
     }
@@ -97,16 +133,16 @@ pub fn parse(content: &str) -> Vec<HostEntry> {
 fn render_block(entry: &HostEntry) -> String {
     let mut s = format!("Host {}\n", entry.alias);
     if let Some(h) = &entry.hostname {
-        s += &format!("    HostName {}\n", h);
+        s += &format!("    HostName {}\n", quote(h));
     }
     if let Some(u) = &entry.user {
-        s += &format!("    User {}\n", u);
+        s += &format!("    User {}\n", quote(u));
     }
     if let Some(p) = entry.port {
         s += &format!("    Port {}\n", p);
     }
     if let Some(i) = &entry.identity_file {
-        s += &format!("    IdentityFile {}\n", i);
+        s += &format!("    IdentityFile {}\n", quote(i));
     }
     s
 }
@@ -155,7 +191,7 @@ fn find_block(lines: &[&str], alias: &str) -> Option<(usize, usize)> {
         if let Some(s) = start {
             return Some(trim_block(lines, s, i));
         }
-        if key == "host" && rest.split_whitespace().collect::<Vec<_>>() == [alias] {
+        if key == "host" && split_args(rest).0 == [alias] {
             start = Some(i);
         }
     }
@@ -178,9 +214,21 @@ fn indent_of(line: &str) -> &str {
     &line[..line.len() - line.trim_start().len()]
 }
 
+/// Set the value on an option line, keeping its indent and trailing comment.
+/// A line that already has that value is returned as it is.
+fn rewrite(line: &str, key: &str, value: &str) -> String {
+    let (args, comment) = split_keyword(line).map(|(_, rest)| split_args(rest)).unwrap_or_default();
+    if args == [value] {
+        return line.to_string();
+    }
+    let sep = if comment.is_empty() { "" } else { " " };
+    format!("{}{} {}{}{}", indent_of(line), key, quote(value), sep, comment)
+}
+
 /// Replace an existing Host block in place. Only the lines sshm models
-/// (Host, HostName, User, Port, IdentityFile) are rewritten; every other
-/// line in the block — and the rest of the file — is preserved verbatim.
+/// (Host, HostName, User, Port, IdentityFile) are rewritten, and only when
+/// their value changes; every other line in the block — and the rest of the
+/// file — is preserved verbatim.
 pub fn update_host(old_alias: &str, entry: &HostEntry) -> Result<()> {
     if entry.alias != old_alias && load_hosts()?.iter().any(|h| h.alias == entry.alias) {
         bail!("host '{}' already exists", entry.alias);
@@ -204,13 +252,14 @@ fn update_in(content: &str, old_alias: &str, entry: &HostEntry) -> Result<String
         );
     };
 
-    let mut block: Vec<String> = vec![format!("{}Host {}", indent_of(lines[start]), entry.alias)];
+    let mut block: Vec<String> = vec![rewrite(lines[start], "Host", &entry.alias)];
     let mut pending = [
         ("HostName", entry.hostname.clone()),
         ("User", entry.user.clone()),
         ("Port", entry.port.map(|p| p.to_string())),
         ("IdentityFile", entry.identity_file.clone()),
     ];
+    let mut seen: Vec<&str> = Vec::new();
     let mut opt_indent: Option<String> = None;
     for &line in &lines[start + 1..end] {
         let Some((key, _)) = split_keyword(line) else {
@@ -221,11 +270,18 @@ fn update_in(content: &str, old_alias: &str, entry: &HostEntry) -> Result<String
             opt_indent = Some(indent_of(line).to_string());
         }
         match pending.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(&key)) {
-            // first occurrence gets the new value; duplicates and cleared
-            // values drop the line
+            // the first occurrence is the one shown in the prompt, so it gets
+            // the new value, or is dropped when the value was cleared. ssh
+            // tries every IdentityFile, so the others stay; for the rest it
+            // ignores repeats, so those go
             Some((k, v)) => {
-                if let Some(v) = v.take() {
-                    block.push(format!("{}{} {}", indent_of(line), k, v));
+                if !seen.contains(k) {
+                    seen.push(*k);
+                    if let Some(v) = v.take() {
+                        block.push(rewrite(line, k, &v));
+                    }
+                } else if *k == "IdentityFile" {
+                    block.push(line.to_string());
                 }
             }
             None => block.push(line.to_string()),
@@ -234,7 +290,7 @@ fn update_in(content: &str, old_alias: &str, entry: &HostEntry) -> Result<String
     let indent = opt_indent.as_deref().unwrap_or("    ").to_string();
     for (k, v) in pending {
         if let Some(v) = v {
-            block.push(format!("{}{} {}", indent, k, v));
+            block.push(format!("{}{} {}", indent, k, quote(&v)));
         }
     }
 
@@ -369,6 +425,68 @@ mod tests {
         let e = HostEntry { alias: "a".into(), hostname: Some("x".into()), ..Default::default() };
         let out = update_in(input, "a", &e).unwrap();
         assert!(out.contains("    # keep me\n    ProxyJump j"));
+    }
+
+    /// Parse the block, change only the user, and write it back — what
+    /// `sshm edit` does when the other prompts are left as they are.
+    fn change_user(input: &str) -> String {
+        let mut e = parse(input).remove(0);
+        e.user = Some("deploy".into());
+        update_in(input, &e.alias.clone(), &e).unwrap()
+    }
+
+    #[test]
+    fn update_keeps_every_identity_file() {
+        let out = change_user("Host a\n    IdentityFile ~/.ssh/work\n    IdentityFile ~/.ssh/home\n");
+        assert_eq!(
+            out,
+            "Host a\n    IdentityFile ~/.ssh/work\n    IdentityFile ~/.ssh/home\n    User deploy\n"
+        );
+    }
+
+    #[test]
+    fn update_keeps_quotes_around_a_path_with_spaces() {
+        let out = change_user("Host a\n    IdentityFile \"~/My Keys/id\"\n");
+        assert!(out.contains("IdentityFile \"~/My Keys/id\"\n"), "{out}");
+    }
+
+    #[test]
+    fn update_keeps_values_followed_by_a_comment() {
+        let out = change_user("Host a # office\n    HostName x # old name: y\n    Port 2222 # not 22\n");
+        assert_eq!(
+            out,
+            "Host a # office\n    HostName x # old name: y\n    Port 2222 # not 22\n    User deploy\n"
+        );
+    }
+
+    #[test]
+    fn update_keeps_the_comment_when_the_value_changes() {
+        let input = "Host a\n    Port 2222 # custom\n";
+        let e = HostEntry { alias: "a".into(), port: Some(2200), ..Default::default() };
+        assert_eq!(update_in(input, "a", &e).unwrap(), "Host a\n    Port 2200 # custom\n");
+    }
+
+    #[test]
+    fn render_quotes_a_path_with_spaces() {
+        let e = HostEntry {
+            alias: "a".into(),
+            identity_file: Some("~/My Keys/id".into()),
+            ..Default::default()
+        };
+        assert!(render_block(&e).contains("IdentityFile \"~/My Keys/id\"\n"));
+    }
+
+    #[test]
+    fn parse_uses_the_first_value_like_ssh() {
+        let hosts = parse("Host a\n    User first\n    User second\n");
+        assert_eq!(hosts[0].user.as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn parse_ignores_a_comment_after_the_alias() {
+        let hosts = parse("Host a # office\n    HostName x\n");
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].alias, "a");
     }
 
     #[test]
